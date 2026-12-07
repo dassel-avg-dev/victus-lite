@@ -5,7 +5,6 @@
 #include <oleauto.h>
 #include <wbemidl.h>
 
-#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <optional>
@@ -42,12 +41,6 @@ enum class ThermalProfile {
     Cool,
 };
 
-enum class PerformanceMode : uint8_t {
-    Balanced    = 0x30,
-    Performance = 0x31,
-    Cool        = 0x50,
-};
-
 struct FanStatus {
     uint32_t fan1_rpm = 0;
     uint32_t fan2_rpm = 0;
@@ -69,9 +62,12 @@ public:
     WmiController& operator=(const WmiController&) = delete;
 
     bool init(std::string& out_error) {
+        close();
+
         HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (FAILED(hr) && hr != RPC_E_CHANGED_MODE) {
             out_error = "CoInitializeEx failed: " + hex_hr(hr);
+            close();
             return false;
         }
         com_initialized_ = SUCCEEDED(hr);
@@ -83,22 +79,25 @@ public:
             nullptr, EOAC_NONE, nullptr);
         if (FAILED(hr) && hr != RPC_E_TOO_LATE) {
             out_error = "CoInitializeSecurity failed: " + hex_hr(hr);
+            close();
             return false;
         }
 
         hr = CoCreateInstance(
             CLSID_WbemLocator, nullptr, CLSCTX_INPROC_SERVER,
             IID_IWbemLocator, reinterpret_cast<void**>(&locator_));
-        if (FAILED(hr)) {
+        if (FAILED(hr) || !locator_) {
             out_error = "CoCreateInstance(WbemLocator) failed: " + hex_hr(hr);
+            close();
             return false;
         }
 
         hr = locator_->ConnectServer(
             Bstr(L"ROOT\\WMI"),
             nullptr, nullptr, nullptr, 0, nullptr, nullptr, &services_);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || !services_) {
             out_error = "ConnectServer(ROOT\\WMI) failed (run as Administrator): " + hex_hr(hr);
+            close();
             return false;
         }
 
@@ -108,6 +107,7 @@ public:
             nullptr, EOAC_NONE);
         if (FAILED(hr)) {
             out_error = "CoSetProxyBlanket failed: " + hex_hr(hr);
+            close();
             return false;
         }
 
@@ -117,8 +117,9 @@ public:
             Bstr(L"hpqBIntM"),
             WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
             nullptr, &enumerator);
-        if (FAILED(hr)) {
+        if (FAILED(hr) || !enumerator) {
             out_error = "hpqBIntM class not found (HP BIOS WMI unavailable): " + hex_hr(hr);
+            close();
             return false;
         }
 
@@ -128,7 +129,9 @@ public:
         enumerator->Release();
 
         if (FAILED(hr) || returned == 0 || !obj) {
+            if (obj) obj->Release();
             out_error = "No hpqBIntM instance found (run as Administrator on an HP OMEN/Victus).";
+            close();
             return false;
         }
 
@@ -137,9 +140,10 @@ public:
         hr = obj->Get(L"__RELPATH", 0, &path_var, nullptr, nullptr);
         obj->Release();
 
-        if (FAILED(hr) || path_var.vt != VT_BSTR) {
+        if (FAILED(hr) || path_var.vt != VT_BSTR || !path_var.bstrVal) {
             VariantClear(&path_var);
             out_error = "Failed to read hpqBIntM __RELPATH.";
+            close();
             return false;
         }
 
@@ -149,6 +153,7 @@ public:
     }
 
     void close() {
+        instance_path_.clear();
         if (services_) {
             services_->Release();
             services_ = nullptr;
@@ -161,12 +166,6 @@ public:
             CoUninitialize();
             com_initialized_ = false;
         }
-    }
-
-    BiosCallResult set_performance_mode(PerformanceMode mode) {
-        // Command 0x20008, CommandType 0x1A: { 0xFF, thermal_policy_byte }
-        const std::vector<uint8_t> payload = { 0xFF, static_cast<uint8_t>(mode) };
-        return call_bios(0x20008, 0x1A, payload, L"hpqBIOSInt0");
     }
 
     /**
@@ -277,12 +276,27 @@ public:
 
         // Populate hpqBDataIn fields: Sign ("SECU"), Command, CommandType, Size, hpqBData
         const std::vector<uint8_t> sign = { 'S', 'E', 'C', 'U' };
-        put_byte_array(data_in, L"Sign", sign);
-        put_uint32(data_in, L"Command", command);
-        put_uint32(data_in, L"CommandType", command_type);
-        put_uint32(data_in, L"Size", static_cast<uint32_t>(payload.size()));
-        if (!payload.empty()) {
-            put_byte_array(data_in, L"hpqBData", payload);
+        auto fail_in = [&](const char* field, HRESULT put_hr) -> BiosCallResult {
+            data_in->Release();
+            in_params->Release();
+            result.error = std::string("Failed to set hpqBDataIn.") + field + ": " + hex_hr(put_hr);
+            return result;
+        };
+
+        if (FAILED(hr = put_byte_array(data_in, L"Sign", sign))) {
+            return fail_in("Sign", hr);
+        }
+        if (FAILED(hr = put_uint32(data_in, L"Command", command))) {
+            return fail_in("Command", hr);
+        }
+        if (FAILED(hr = put_uint32(data_in, L"CommandType", command_type))) {
+            return fail_in("CommandType", hr);
+        }
+        if (FAILED(hr = put_uint32(data_in, L"Size", static_cast<uint32_t>(payload.size())))) {
+            return fail_in("Size", hr);
+        }
+        if (!payload.empty() && FAILED(hr = put_byte_array(data_in, L"hpqBData", payload))) {
+            return fail_in("hpqBData", hr);
         }
 
         VARIANT v_in;
@@ -317,36 +331,92 @@ public:
         hr = out_params->Get(L"OutData", 0, &v_out, nullptr, nullptr);
         out_params->Release();
 
-        if (SUCCEEDED(hr) && v_out.vt == VT_UNKNOWN && v_out.punkVal) {
-            IWbemClassObject* out_data = nullptr;
-            if (SUCCEEDED(v_out.punkVal->QueryInterface(IID_IWbemClassObject, reinterpret_cast<void**>(&out_data))) && out_data) {
-                VARIANT v_rc;
-                VariantInit(&v_rc);
-                if (SUCCEEDED(out_data->Get(L"rwReturnCode", 0, &v_rc, nullptr, nullptr))) {
-                    result.bios_return_code = static_cast<uint32_t>(v_rc.ulVal);
-                }
-                VariantClear(&v_rc);
+        if (FAILED(hr) || v_out.vt != VT_UNKNOWN || !v_out.punkVal) {
+            VariantClear(&v_out);
+            result.error = FAILED(hr)
+                ? "Failed to read OutData from BIOS response: " + hex_hr(hr)
+                : "Missing or invalid OutData in BIOS response.";
+            return result;
+        }
 
-                VARIANT v_bytes;
-                VariantInit(&v_bytes);
-                if (SUCCEEDED(out_data->Get(L"Data", 0, &v_bytes, nullptr, nullptr)) &&
-                    (v_bytes.vt == (VT_ARRAY | VT_UI1)) && v_bytes.parray) {
-                    LONG lb = 0, ub = 0;
-                    SafeArrayGetLBound(v_bytes.parray, 1, &lb);
-                    SafeArrayGetUBound(v_bytes.parray, 1, &ub);
-                    if (ub >= lb) {
-                        uint8_t* raw = nullptr;
-                        if (SUCCEEDED(SafeArrayAccessData(v_bytes.parray, reinterpret_cast<void**>(&raw)))) {
-                            result.data.assign(raw, raw + (ub - lb + 1));
-                            SafeArrayUnaccessData(v_bytes.parray);
+        IWbemClassObject* out_data = nullptr;
+        hr = v_out.punkVal->QueryInterface(IID_IWbemClassObject, reinterpret_cast<void**>(&out_data));
+        VariantClear(&v_out);
+        if (FAILED(hr) || !out_data) {
+            result.error = "QueryInterface(IWbemClassObject) on OutData failed: " + hex_hr(hr);
+            return result;
+        }
+
+        VARIANT v_rc;
+        VariantInit(&v_rc);
+        hr = out_data->Get(L"rwReturnCode", 0, &v_rc, nullptr, nullptr);
+        bool has_valid_rc = false;
+        if (SUCCEEDED(hr)) {
+            switch (v_rc.vt) {
+                case VT_UI4:
+                    result.bios_return_code = v_rc.ulVal;
+                    has_valid_rc = true;
+                    break;
+                case VT_I4:
+                    result.bios_return_code = static_cast<uint32_t>(v_rc.lVal);
+                    has_valid_rc = true;
+                    break;
+                case VT_UI2:
+                    result.bios_return_code = static_cast<uint32_t>(v_rc.uiVal);
+                    has_valid_rc = true;
+                    break;
+                case VT_I2:
+                    result.bios_return_code = static_cast<uint32_t>(static_cast<int32_t>(v_rc.iVal));
+                    has_valid_rc = true;
+                    break;
+                case VT_UI1:
+                    result.bios_return_code = static_cast<uint32_t>(v_rc.bVal);
+                    has_valid_rc = true;
+                    break;
+                case VT_I1:
+                    result.bios_return_code = static_cast<uint32_t>(static_cast<int32_t>(v_rc.cVal));
+                    has_valid_rc = true;
+                    break;
+                default:
+                    if (v_rc.vt != VT_NULL && v_rc.vt != VT_EMPTY && v_rc.vt != VT_BOOL) {
+                        VARIANT v_u4;
+                        VariantInit(&v_u4);
+                        if (SUCCEEDED(VariantChangeType(&v_u4, &v_rc, 0, VT_UI4))) {
+                            result.bios_return_code = v_u4.ulVal;
+                            has_valid_rc = true;
                         }
+                        VariantClear(&v_u4);
                     }
-                }
-                VariantClear(&v_bytes);
-                out_data->Release();
+                    break;
             }
         }
-        VariantClear(&v_out);
+        VariantClear(&v_rc);
+
+        if (!has_valid_rc) {
+            out_data->Release();
+            result.error = FAILED(hr)
+                ? "Failed to read rwReturnCode from BIOS OutData: " + hex_hr(hr)
+                : "Missing, null, or non-integer rwReturnCode in BIOS OutData.";
+            return result;
+        }
+
+        VARIANT v_bytes;
+        VariantInit(&v_bytes);
+        if (SUCCEEDED(out_data->Get(L"Data", 0, &v_bytes, nullptr, nullptr)) &&
+            (v_bytes.vt == (VT_ARRAY | VT_UI1)) && v_bytes.parray) {
+            LONG lb = 0, ub = 0;
+            if (SUCCEEDED(SafeArrayGetLBound(v_bytes.parray, 1, &lb)) &&
+                SUCCEEDED(SafeArrayGetUBound(v_bytes.parray, 1, &ub)) &&
+                ub >= lb) {
+                uint8_t* raw = nullptr;
+                if (SUCCEEDED(SafeArrayAccessData(v_bytes.parray, reinterpret_cast<void**>(&raw))) && raw) {
+                    result.data.assign(raw, raw + (ub - lb + 1));
+                    SafeArrayUnaccessData(v_bytes.parray);
+                }
+            }
+        }
+        VariantClear(&v_bytes);
+        out_data->Release();
 
         result.ok = (result.bios_return_code == 0);
         if (!result.ok) {
@@ -356,34 +426,43 @@ public:
     }
 
 private:
-    static void put_uint32(IWbemClassObject* obj, const wchar_t* name, uint32_t value) {
+    static HRESULT put_uint32(IWbemClassObject* obj, const wchar_t* name, uint32_t value) {
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_I4;
         v.lVal = static_cast<LONG>(value);
-        obj->Put(name, 0, &v, CIM_UINT32);
+        HRESULT hr = obj->Put(name, 0, &v, CIM_UINT32);
         VariantClear(&v);
+        return hr;
     }
 
-    static void put_byte_array(IWbemClassObject* obj, const wchar_t* name, const std::vector<uint8_t>& bytes) {
+    static HRESULT put_byte_array(IWbemClassObject* obj, const wchar_t* name, const std::vector<uint8_t>& bytes) {
         SAFEARRAYBOUND bound{};
         bound.lLbound = 0;
         bound.cElements = static_cast<ULONG>(bytes.size());
         SAFEARRAY* sa = SafeArrayCreate(VT_UI1, 1, &bound);
-        if (!sa) return;
+        if (!sa) return E_OUTOFMEMORY;
 
         uint8_t* raw = nullptr;
-        if (SUCCEEDED(SafeArrayAccessData(sa, reinterpret_cast<void**>(&raw)))) {
-            for (size_t i = 0; i < bytes.size(); ++i) raw[i] = bytes[i];
-            SafeArrayUnaccessData(sa);
+        HRESULT hr = SafeArrayAccessData(sa, reinterpret_cast<void**>(&raw));
+        if (FAILED(hr) || (!bytes.empty() && !raw)) {
+            SafeArrayDestroy(sa);
+            return FAILED(hr) ? hr : E_POINTER;
+        }
+        for (size_t i = 0; i < bytes.size(); ++i) raw[i] = bytes[i];
+        hr = SafeArrayUnaccessData(sa);
+        if (FAILED(hr)) {
+            SafeArrayDestroy(sa);
+            return hr;
         }
 
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_ARRAY | VT_UI1;
         v.parray = sa;
-        obj->Put(name, 0, &v, CIM_UINT8 | CIM_FLAG_ARRAY);
+        hr = obj->Put(name, 0, &v, CIM_UINT8 | CIM_FLAG_ARRAY);
         VariantClear(&v);
+        return hr;
     }
 
     static std::string hex_hr(HRESULT hr) {

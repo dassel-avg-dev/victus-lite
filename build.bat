@@ -28,8 +28,10 @@ echo   winget install BrechtSanders.WinLibs.POSIX.UCRT
 exit /b 1
 
 :done
-if %errorlevel%==0 (
+set BUILD_RC=%errorlevel%
+if %BUILD_RC%==0 (
     echo Build succeeded: victus.exe
 ) else (
     echo Build failed.
+    exit /b %BUILD_RC%
 )
