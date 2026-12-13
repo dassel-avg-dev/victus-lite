@@ -16,7 +16,7 @@
 
 namespace {
 
-constexpr const char* kVersion = "1.2.0";
+constexpr const char* kVersion = "1.3.0";
 
 bool is_elevated() {
     BOOL admin = FALSE;
@@ -44,7 +44,7 @@ std::wstring get_exe_path() {
 }
 
 /** Relaunch self via UAC prompt when started interactively without elevation. */
-bool try_relaunch_elevated(hp::PolicyVersion policy_ver, bool policy_explicit, bool no_save) {
+bool try_relaunch_elevated(hp::PolicyVersion policy_ver, bool policy_explicit, bool save) {
     std::wstring exe_path = get_exe_path();
     if (exe_path.empty()) return false;
 
@@ -53,9 +53,9 @@ bool try_relaunch_elevated(hp::PolicyVersion policy_ver, bool policy_explicit, b
         if (policy_ver == hp::PolicyVersion::V0) params += L"--v0";
         else if (policy_ver == hp::PolicyVersion::V1) params += L"--v1";
     }
-    if (no_save) {
+    if (save) {
         if (!params.empty()) params += L" ";
-        params += L"--no-save";
+        params += L"--save";
     }
 
     HINSTANCE res = ShellExecuteW(
@@ -106,7 +106,7 @@ bool is_known_command(const std::string& cmd) {
 void print_usage(std::ostream& os = std::cout) {
     os
         << "victus - Lightweight HP Victus/OMEN Performance & Fan CLI (v" << kVersion << ")\n\n"
-        << "Commands:\n"
+        << "Commands (temporary until reboot/sleep unless -s/--save is passed):\n"
         << "  victus                  Interactive menu (auto-prompts Admin if double-clicked)\n"
         << "  victus status           Read current fan speeds (RPM) & saved persistence state\n"
         << "  victus perf             Set Performance mode (v1: 0x31, v0: 0x01)\n"
@@ -119,9 +119,10 @@ void print_usage(std::ostream& os = std::cout) {
         << "  victus apply            Re-apply saved config (used automatically on boot/wake)\n"
         << "  victus restore | reset  Restore Balanced + Auto fans, delete config & startup task\n\n"
         << "Options:\n"
+        << "  -s, --save              Save this command's setting(s) for boot/wake (overwrites saved config)\n"
+        << "  --no-save               Do not save (default; kept for backwards compatibility)\n"
         << "  --v0                    Force legacy v0 thermal policy bytes (older Victus/OMEN)\n"
         << "  --v1                    Force modern v1 thermal policy bytes (default: auto)\n"
-        << "  --no-save               Apply hardware change without saving config or startup task\n"
         << "  -v, --version           Print version\n"
         << "  -h, --help              Print help\n";
 }
@@ -151,40 +152,34 @@ bool print_status(hp::WmiController& ctl) {
 }
 
 template <typename UpdateFn>
-void persist_setting(
-    bool no_save,
+bool persist_setting(
+    bool save,
     hp::PolicyVersion policy_ver,
     bool policy_explicit,
     UpdateFn&& update_fn)
 {
-    if (no_save) return;
+    if (!save) return false;
 
-    hp::SavedConfig cfg;
-    std::string err;
-    hp::load_config(cfg, err);
-    if (!err.empty()) {
-        std::cerr << "[WARNING] Could not read existing config (" << err << "); overwriting.\n";
-        err.clear();
-    }
-
+    hp::SavedConfig cfg{};
     update_fn(cfg);
-    if (policy_explicit) {
-        cfg.policy_version = policy_ver;
-    }
+    cfg.policy_version = policy_explicit ? policy_ver : hp::PolicyVersion::Auto;
 
+    std::string err;
     if (!hp::save_config(cfg, err)) {
         std::cerr << "[WARNING] Failed to save config: " << err << "\n";
-        return;
+        return false;
     }
 
     std::wstring exe_path = get_exe_path();
     if (exe_path.empty()) {
         std::cerr << "[WARNING] Failed to resolve executable path for startup task.\n";
-        return;
+        return false;
     }
     if (!hp::install_startup_task(exe_path, err)) {
         std::cerr << "[WARNING] Failed to install startup task: " << err << "\n";
+        return false;
     }
+    return true;
 }
 
 bool parse_fan_args(const std::vector<std::string>& args, uint8_t& u1, uint8_t& u2) {
@@ -297,20 +292,24 @@ bool handle_command(
     const std::vector<std::string>& args,
     hp::PolicyVersion policy_ver,
     bool policy_explicit,
-    bool no_save)
+    bool save)
 {
     const std::string& cmd = args[0];
 
     if (cmd == "status" || cmd == "st") {
+        if (save) {
+            std::cerr << "[WARNING] --save has no effect on '" << cmd << "'.\n";
+        }
         return print_status(ctl);
     }
     if (cmd == "balanced" || cmd == "bal") {
         auto r = ctl.set_thermal_profile(hp::ThermalProfile::Balanced, policy_ver);
         if (r.ok) {
-            std::cout << "[OK] Mode set to Balanced.\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                 cfg.profile = hp::ThermalProfile::Balanced;
             });
+            std::cout << "[OK] Mode set to Balanced"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
         } else {
             std::cerr << "[ERROR] " << r.error << "\n";
         }
@@ -319,10 +318,11 @@ bool handle_command(
     if (cmd == "perf" || cmd == "performance") {
         auto r = ctl.set_thermal_profile(hp::ThermalProfile::Performance, policy_ver);
         if (r.ok) {
-            std::cout << "[OK] Mode set to Performance.\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                 cfg.profile = hp::ThermalProfile::Performance;
             });
+            std::cout << "[OK] Mode set to Performance"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
         } else {
             std::cerr << "[ERROR] " << r.error << "\n";
         }
@@ -331,10 +331,11 @@ bool handle_command(
     if (cmd == "cool" || cmd == "eco") {
         auto r = ctl.set_thermal_profile(hp::ThermalProfile::Cool, policy_ver);
         if (r.ok) {
-            std::cout << "[OK] Mode set to Cool/Eco.\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                 cfg.profile = hp::ThermalProfile::Cool;
             });
+            std::cout << "[OK] Mode set to Cool/Eco"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
         } else {
             std::cerr << "[ERROR] " << r.error << "\n";
         }
@@ -344,12 +345,13 @@ bool handle_command(
         auto r_max = ctl.set_fan_max(false);
         auto r_lvl = ctl.set_fan_levels(0, 0);
         if (r_max.ok || r_lvl.ok) {
-            std::cout << "[OK] Fans set to Auto.\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                 cfg.fan_mode = hp::SavedFanMode::Auto;
                 cfg.fan1_x100 = 0;
                 cfg.fan2_x100 = 0;
             });
+            std::cout << "[OK] Fans set to Auto"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
             return true;
         }
         std::cerr << "[ERROR] " << (!r_max.ok ? r_max.error : r_lvl.error) << "\n";
@@ -360,13 +362,14 @@ bool handle_command(
         auto r_lvl = ctl.set_fan_levels(0, 0);
         auto r_mode = ctl.set_thermal_profile(hp::ThermalProfile::Cool, policy_ver);
         if (r_mode.ok && (r_max.ok || r_lvl.ok)) {
-            std::cout << "[OK] Max/manual fan override off; Cool/Eco mode active (BIOS manages fan minimum).\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                 cfg.fan_mode = hp::SavedFanMode::Auto;
                 cfg.fan1_x100 = 0;
                 cfg.fan2_x100 = 0;
                 cfg.profile = hp::ThermalProfile::Cool;
             });
+            std::cout << "[OK] Max/manual fan override off; Cool/Eco mode active (BIOS manages fan minimum)"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
             return true;
         }
         std::cerr << "[ERROR] Failed: "
@@ -376,10 +379,11 @@ bool handle_command(
     if (cmd == "max" || cmd == "fan-max") {
         auto r = ctl.set_fan_max(true);
         if (r.ok) {
-            std::cout << "[OK] Fans set to Max.\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                 cfg.fan_mode = hp::SavedFanMode::Max;
             });
+            std::cout << "[OK] Fans set to Max"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
         } else {
             std::cerr << "[ERROR] " << r.error << "\n";
         }
@@ -394,12 +398,13 @@ bool handle_command(
             auto r_max = ctl.set_fan_max(false);
             auto r_lvl = ctl.set_fan_levels(0, 0);
             if (r_max.ok || r_lvl.ok) {
-                std::cout << "[OK] Fans set to Auto (0 RPM override).\n";
-                persist_setting(no_save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
+                bool saved = persist_setting(save, policy_ver, policy_explicit, [](hp::SavedConfig& cfg) {
                     cfg.fan_mode = hp::SavedFanMode::Auto;
                     cfg.fan1_x100 = 0;
                     cfg.fan2_x100 = 0;
                 });
+                std::cout << "[OK] Fans set to Auto (0 RPM override)"
+                          << (saved ? " (saved for boot/wake)" : "") << ".\n";
                 return true;
             }
             std::cerr << "[ERROR] " << (!r_max.ok ? r_max.error : r_lvl.error)
@@ -409,19 +414,23 @@ bool handle_command(
         ctl.set_fan_max(false);
         auto r = ctl.set_fan_levels(u1, u2);
         if (r.ok) {
-            std::cout << "[OK] Manual fan levels set: Fan1=" << (u1 * 100)
-                      << " RPM, Fan2=" << (u2 * 100) << " RPM.\n";
-            persist_setting(no_save, policy_ver, policy_explicit, [u1, u2](hp::SavedConfig& cfg) {
+            bool saved = persist_setting(save, policy_ver, policy_explicit, [u1, u2](hp::SavedConfig& cfg) {
                 cfg.fan_mode = hp::SavedFanMode::Manual;
                 cfg.fan1_x100 = u1;
                 cfg.fan2_x100 = u2;
             });
+            std::cout << "[OK] Manual fan levels set: Fan1=" << (u1 * 100)
+                      << " RPM, Fan2=" << (u2 * 100) << " RPM"
+                      << (saved ? " (saved for boot/wake)" : "") << ".\n";
         } else {
             std::cerr << "[ERROR] " << r.error << " (Some Victus 15 BIOS versions only allow auto / max.)\n";
         }
         return r.ok;
     }
     if (cmd == "restore" || cmd == "reset" || cmd == "default") {
+        if (save) {
+            std::cerr << "[WARNING] --save has no effect on '" << cmd << "'.\n";
+        }
         auto r_max = ctl.set_fan_max(false);
         auto r_lvl = ctl.set_fan_levels(0, 0);
         auto r_mode = ctl.set_thermal_profile(hp::ThermalProfile::Balanced, policy_ver);
@@ -451,11 +460,12 @@ void run_interactive(
     hp::WmiController& ctl,
     hp::PolicyVersion policy_ver,
     bool policy_explicit,
-    bool no_save)
+    bool save)
 {
     while (true) {
         std::cout << "\n=== victus-lite (v" << kVersion << ") ===\n";
         print_status(ctl);
+        std::cout << "Save on apply: " << (save ? "ON" : "OFF") << "\n";
         std::cout
             << "1) Performance Mode\n"
             << "2) Balanced Mode\n"
@@ -465,7 +475,8 @@ void run_interactive(
             << "6) Fan: Manual RPM (if supported by BIOS)\n"
             << "7) Off (Cool/Eco + Auto Fan)\n"
             << "8) Restore Defaults (Balanced + Auto + clear persistence)\n"
-            << "9) Refresh Status\n"
+            << "9) Toggle Save for Boot/Wake (currently " << (save ? "ON" : "OFF") << ")\n"
+            << "10) Refresh Status\n"
             << "0) Exit\n"
             << "Select> ";
 
@@ -478,11 +489,11 @@ void run_interactive(
         }
 
         if (choice == 0) break;
-        if (choice == 1) handle_command(ctl, {"perf"}, policy_ver, policy_explicit, no_save);
-        else if (choice == 2) handle_command(ctl, {"balanced"}, policy_ver, policy_explicit, no_save);
-        else if (choice == 3) handle_command(ctl, {"cool"}, policy_ver, policy_explicit, no_save);
-        else if (choice == 4) handle_command(ctl, {"auto"}, policy_ver, policy_explicit, no_save);
-        else if (choice == 5) handle_command(ctl, {"max"}, policy_ver, policy_explicit, no_save);
+        if (choice == 1) handle_command(ctl, {"perf"}, policy_ver, policy_explicit, save);
+        else if (choice == 2) handle_command(ctl, {"balanced"}, policy_ver, policy_explicit, save);
+        else if (choice == 3) handle_command(ctl, {"cool"}, policy_ver, policy_explicit, save);
+        else if (choice == 4) handle_command(ctl, {"auto"}, policy_ver, policy_explicit, save);
+        else if (choice == 5) handle_command(ctl, {"max"}, policy_ver, policy_explicit, save);
         else if (choice == 6) {
             int f1 = 0, f2 = 0;
             std::cout << "Enter Fan1 and Fan2 levels in 100-RPM units (0=auto, or 20..60, e.g. '35 35'): ";
@@ -502,10 +513,14 @@ void run_interactive(
                 {"fan", std::to_string(f1), std::to_string(f2)},
                 policy_ver,
                 policy_explicit,
-                no_save);
+                save);
         }
-        else if (choice == 7) handle_command(ctl, {"off"}, policy_ver, policy_explicit, no_save);
-        else if (choice == 8) handle_command(ctl, {"restore"}, policy_ver, policy_explicit, no_save);
+        else if (choice == 7) handle_command(ctl, {"off"}, policy_ver, policy_explicit, save);
+        else if (choice == 8) handle_command(ctl, {"restore"}, policy_ver, policy_explicit, false);
+        else if (choice == 9) {
+            save = !save;
+            std::cout << "[INFO] Save on apply is now " << (save ? "ON" : "OFF") << ".\n";
+        }
     }
 }
 
@@ -514,7 +529,7 @@ void run_interactive(
 int main(int argc, char* argv[]) {
     hp::PolicyVersion policy_ver = hp::PolicyVersion::Auto;
     bool policy_explicit = false;
-    bool no_save = false;
+    bool save = false;
     std::vector<std::string> args;
 
     for (int i = 1; i < argc; ++i) {
@@ -537,8 +552,12 @@ int main(int argc, char* argv[]) {
             policy_explicit = true;
             continue;
         }
+        if (a == "--save" || a == "-s") {
+            save = true;
+            continue;
+        }
         if (a == "--no-save") {
-            no_save = true;
+            save = false;
             continue;
         }
         if (!a.empty() && a[0] == '-') {
@@ -562,12 +581,15 @@ int main(int argc, char* argv[]) {
             }
         }
         if (args[0] == "apply") {
+            if (save) {
+                std::cerr << "[WARNING] --save has no effect on 'apply'.\n";
+            }
             return handle_apply(policy_ver, policy_explicit);
         }
     }
 
     if (args.empty() && !is_elevated() && _isatty(_fileno(stdin))) {
-        if (try_relaunch_elevated(policy_ver, policy_explicit, no_save)) {
+        if (try_relaunch_elevated(policy_ver, policy_explicit, save)) {
             return 0;
         }
     }
@@ -584,9 +606,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (!args.empty()) {
-        return handle_command(ctl, args, policy_ver, policy_explicit, no_save) ? 0 : 1;
+        return handle_command(ctl, args, policy_ver, policy_explicit, save) ? 0 : 1;
     }
 
-    run_interactive(ctl, policy_ver, policy_explicit, no_save);
+    run_interactive(ctl, policy_ver, policy_explicit, save);
     return 0;
 }

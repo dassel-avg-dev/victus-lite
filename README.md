@@ -11,7 +11,7 @@ It communicates directly with HP's ACPI/WMI BIOS interface (`ROOT\WMI`, class `h
 ## Features
 
 - **Zero background footprint:** Runs only when invoked and exits immediately (optional boot/wake re-apply runs once via Windows Task Scheduler with no resident service).
-- **Reboot & wake persistence:** Setting commands (`perf`, `balanced`, `cool`, `auto`, `max`, `off`, `fan`) automatically save your configuration to `%ProgramData%\victus-lite\config.ini` and register a `victus-lite` Windows Scheduled Task to re-apply it at boot and resume from sleep/Modern Standby (use `--no-save` to skip saving, or `victus restore` to revert and remove).
+- **Reboot & wake persistence (opt-in):** All setting commands are temporary by default; pass `-s` / `--save` to save the command's setting(s) to `%ProgramData%\victus-lite\config.ini` and register a `victus-lite` Windows Scheduled Task to re-apply them at boot and resume from sleep/Modern Standby (use `victus restore` to revert and remove).
 - **No third-party dependencies:** Uses standard Windows COM / WMI APIs (`ole32`, `oleaut32`, `wbemuuid`, `shell32`).
 - **Performance / Thermal Mode switching:** `Balanced`, `Performance`, and `Cool / Eco` (automatic **v1** with **v0** fallback, plus `--v0` / `--v1` overrides).
 - **Fan control:** `Auto`, `Max`, `Off` (disables max/manual overrides + enables Cool/Eco), and manual RPM level setting (when permitted by BIOS).
@@ -25,7 +25,7 @@ It communicates directly with HP's ACPI/WMI BIOS interface (`ROOT\WMI`, class `h
 
 - **Hardware:** HP Victus or HP OMEN laptop exposing the `hpqBIntM` WMI class (`ACPI\PNP0C14\0`).
 - **OS:** Windows 10 / Windows 11 (x64).
-- **Privileges:** **Administrator** rights are required at runtime because Windows restricts `ROOT\WMI` `hpqBIntM` access to elevated processes (`-h` / `--help` and `-v` / `--version` work without elevation). Launching interactively without arguments auto-prompts for UAC elevation and preserves `--v0`, `--v1`, and `--no-save` flags.
+- **Privileges:** **Administrator** rights are required at runtime because Windows restricts `ROOT\WMI` `hpqBIntM` access to elevated processes (`-h` / `--help` and `-v` / `--version` work without elevation). Launching interactively without arguments auto-prompts for UAC elevation and preserves `--v0`, `--v1`, and `--save` flags.
 - **Compiler (to build from source):** Any of:
   - MinGW-w64 `g++` (e.g., `w64devkit`)
   - MSVC (`cl.exe` from Visual Studio / Build Tools)
@@ -94,19 +94,20 @@ Open **Terminal (Admin)** (`Win + X` → **Terminal (Admin)**).
 
 | Command | Aliases / Flags | Action |
 | :--- | :--- | :--- |
-| `victus` | — | Launch the interactive menu (auto-prompts UAC if not elevated; includes `Off` and `Restore Defaults` options and displays saved config / startup task state) |
+| `victus` | — | Launch the interactive menu (auto-prompts UAC if not elevated; includes `Off`, `Restore Defaults`, and a `Save on apply` toggle, and displays saved config / startup task state) |
 | `victus status` | `st` | Print current Fan 1 and Fan 2 speeds (RPM), saved config, and startup task status |
-| `victus perf` | `performance` | Set **Performance** thermal profile (v1: `0x31`, v0: `0x01`) and save |
-| `victus balanced` | `bal` | Set **Balanced** thermal profile (v1: `0x30`, v0: `0x00`) and save |
-| `victus cool` | `eco` | Set **Cool / Eco** thermal profile (v1: `0x50`, v0: `0x02`) and save |
-| `victus auto` | `fan-auto` | Disable Max override, return fans to BIOS Auto, and save |
-| `victus off` | — | Turn off Max/manual fan overrides (`0x27`/`0x2E`), switch to **Cool / Eco**, and save |
-| `victus max` | `fan-max` | Force fans to **Max** speed and save |
-| `victus fan <n> [n2]` | `fan-set` | Set manual speed in 100-RPM units (`0` = auto, `20..60` = 2000–6000 RPM) and save |
+| `victus perf` | `performance` | Set **Performance** thermal profile (v1: `0x31`, v0: `0x01`) |
+| `victus balanced` | `bal` | Set **Balanced** thermal profile (v1: `0x30`, v0: `0x00`) |
+| `victus cool` | `eco` | Set **Cool / Eco** thermal profile (v1: `0x50`, v0: `0x02`) |
+| `victus auto` | `fan-auto` | Disable Max override and return fans to BIOS Auto |
+| `victus off` | — | Turn off Max/manual fan overrides (`0x27`/`0x2E`) and switch to **Cool / Eco** |
+| `victus max` | `fan-max` | Force fans to **Max** speed |
+| `victus fan <n> [n2]` | `fan-set` | Set manual speed in 100-RPM units (`0` = auto, `20..60` = 2000–6000 RPM) |
 | `victus apply` | — | Re-apply saved config from `%ProgramData%\victus-lite\config.ini` (used at boot/wake) |
 | `victus restore` | `reset`, `default` | Restore **Balanced** + **Auto** fans, delete saved config, and remove startup task |
+| `-s` / `--save` | *(flag)* | Save this command's setting(s) for boot/wake (overwrites existing `config.ini`) |
+| `--no-save` | *(flag)* | Do not save (default behavior; kept for backwards compatibility) |
 | `--v0` / `--v1` | *(flag)* | Force legacy v0 or modern v1 thermal policy bytes (default: try v1, fallback to v0) |
-| `--no-save` | *(flag)* | Apply hardware change without writing `config.ini` or installing the startup task |
 | `victus --version` | `-v`, `version` | Print version (does not require Admin) |
 | `victus --help` | `-h`, `help` | Print command help (does not require Admin) |
 
@@ -114,30 +115,32 @@ Open **Terminal (Admin)** (`Win + X` → **Terminal (Admin)**).
 
 ```powershell
 victus status          # Check current fan RPM, saved config, and startup task state
-victus perf            # High performance profile for gaming/heavy work (persisted)
-victus max             # Force maximum fan cooling (persisted)
-victus off             # Disable max/manual fan override and switch to Cool/Eco (persisted)
+victus perf            # High performance profile for gaming/heavy work (temporary)
+victus max --save      # Force maximum fan cooling and persist across reboot/wake
+victus off             # Disable max/manual fan override and switch to Cool/Eco (temporary)
 victus fan 35          # Set both fans to 3500 RPM (if supported by BIOS)
 victus fan 35 40       # Set Fan 1 to 3500 RPM and Fan 2 to 4000 RPM
-victus auto            # Return fans to default BIOS curve
-victus perf --no-save  # Apply Performance temporarily without saving or registering task
+victus auto -s         # Return fans to default BIOS curve and persist Auto fan mode
+victus perf --no-save  # Explicit temporary apply (same as omitting --save)
 victus restore         # Reset to Balanced + Auto fans and remove saved config & task
 ```
 
-### Automatic Reboot & Wake Persistence
+### Reboot & Wake Persistence (`--save` / `-s`)
 
-HP's BIOS/EC often resets thermal profile and fan overrides after a reboot, cold boot, sleep (S3), or Modern Standby wake. When you run a setting command (`perf`, `balanced`, `cool`, `auto`, `max`, `off`, or `fan`), `victus` automatically:
+HP's BIOS/EC often resets thermal profile and fan overrides after a reboot, cold boot, sleep (S3), or Modern Standby wake. By default, `victus` applies changes **temporarily** without writing any files or scheduled tasks (`--no-save` is accepted for backwards compatibility).
 
-1. Merges and saves your active setting(s) to `%ProgramData%\victus-lite\config.ini` (along with `--v0`/`--v1` if explicitly passed):
-   - `perf`, `balanced`, and `cool` update `profile` while preserving the saved `fan_mode`.
-   - `auto`, `max`, and `fan` update `fan_mode` (with `fan 0` saving `Auto`) while preserving the saved `profile`.
-   - `off` sets both `profile=cool` and `fan_mode=auto`.
+When you pass `-s` or `--save` to a setting command (`perf`, `balanced`, `cool`, `auto`, `max`, `off`, or `fan`), or enable **Save on apply** in the interactive menu, `victus`:
+
+1. **Overwrites** `%ProgramData%\victus-lite\config.ini` with only that command's setting(s) (plus `--v0`/`--v1` if explicitly passed, otherwise `auto`):
+   - `perf --save`, `balanced --save`, and `cool --save` save only `profile`.
+   - `auto --save`, `max --save`, and `fan ... --save` save only `fan_mode` (with `fan 0 --save` saving `Auto`).
+   - `off --save` saves both `profile=cool` and `fan_mode=auto`.
 2. Registers a Windows Scheduled Task named `victus-lite` running as `SYSTEM` (`HighestAvailable`) with battery-safe settings (`DisallowStartIfOnBatteries=false`, `StopIfGoingOnBatteries=false`) that executes `victus.exe apply` on:
    - System startup (5-second delay, with up to 5 WMI initialization retries)
    - Wake from sleep (`Microsoft-Windows-Power-Troubleshooter`, Event ID `1`)
    - Modern Standby exit (`Microsoft-Windows-Kernel-Power`, Event ID `507`)
 
-Run `victus status` to inspect current fan RPM alongside `Saved config` and `Startup task` (`active`/`inactive`). To apply settings temporarily without modifying `config.ini` or the scheduled task, pass `--no-save`. To revert to Balanced + Auto fans and remove both `config.ini` and the `victus-lite` scheduled task, run `victus restore` (aliases: `reset`, `default`).
+Run `victus status` to inspect current fan RPM alongside `Saved config` and `Startup task` (`active`/`inactive`). To revert to Balanced + Auto fans and remove both `config.ini` and the `victus-lite` scheduled task, run `victus restore` (aliases: `reset`, `default`).
 
 ---
 
