@@ -42,6 +42,8 @@ It communicates directly with HP's ACPI/WMI BIOS interface (`ROOT\WMI`, class `h
 | `main.cpp` | CLI argument parser, elevation check, RPM clamping, persistence integration, and interactive menu. |
 | `build.bat` | Build script supporting MSVC (`cl`), MinGW (`g++`), and Clang (`clang++`). |
 | `setup.ps1` | Checks requirements (64-bit Windows, `hpqBIntM`, C++ compiler), installs `w64devkit` if missing, and builds `victus.exe`. |
+| `install.ps1` | One-liner installer that clones/updates the repo to `%LOCALAPPDATA%\Programs\victus-lite` and runs `setup.ps1 -AddToPath`. |
+| `uninstall.ps1` | One-liner uninstaller that restores defaults, removes the startup task, config, `PATH` entry, and install folder. |
 | `assets/screenshot.png` | CLI help output screenshot. |
 | `LICENSE` | MIT License. |
 | `.gitignore` | Ignores compiled binaries and build/IDE artifacts. |
@@ -50,7 +52,23 @@ It communicates directly with HP's ACPI/WMI BIOS interface (`ROOT\WMI`, class `h
 
 ## Setup & Building
 
-### Automatic Setup (Recommended)
+### One-Liner Install (Recommended)
+
+Open PowerShell and run:
+
+```powershell
+irm https://raw.githubusercontent.com/dassel-avg-dev/victus-lite/main/install.ps1 | iex
+```
+
+This clones `victus-lite` into `%LOCALAPPDATA%\Programs\victus-lite` (installing Git via `winget` if missing and available), runs `setup.ps1 -AddToPath` to install `w64devkit` if no C++17 compiler is found, builds `victus.exe`, and adds it to your User `PATH`. Re-running the same command updates a clean existing install.
+
+To pass custom flags (such as `-InstallDir`, `-Branch`, or `-NoPath`), invoke it via a script block:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/dassel-avg-dev/victus-lite/main/install.ps1))) -InstallDir "C:\Tools\victus-lite"
+```
+
+### Local Clone Setup
 
 Run `setup.ps1` to verify requirements (64-bit Windows, `hpqBIntM` WMI class, C++17 compiler), automatically download and install `w64devkit` (`g++`) if no compiler is found, and build `victus.exe`:
 
@@ -83,6 +101,29 @@ cl /std:c++17 /O2 /EHsc /W4 main.cpp ole32.lib oleaut32.lib wbemuuid.lib shell32
 ```
 
 *(Optional)* Add the folder containing `victus.exe` to your User `PATH` so you can run `victus` from anywhere.
+
+---
+
+## Uninstall
+
+Run in **Terminal (Admin)** to restore BIOS defaults (`Balanced` + `Auto` fans), remove the `victus-lite` Scheduled Task, delete `%ProgramData%\victus-lite`, clean your User `PATH`, and remove `%LOCALAPPDATA%\Programs\victus-lite`:
+
+```powershell
+# Run in Terminal (Admin) to restore BIOS defaults and remove startup task & config
+irm https://raw.githubusercontent.com/dassel-avg-dev/victus-lite/main/uninstall.ps1 | iex
+```
+
+By default, `w64devkit` is kept so other builds continue to work. To also remove `%LOCALAPPDATA%\Programs\w64devkit` and its `PATH` entry, pass `-RemoveCompiler`:
+
+```powershell
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/dassel-avg-dev/victus-lite/main/uninstall.ps1))) -RemoveCompiler
+```
+
+From a local clone, you can also run:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\uninstall.ps1
+```
 
 ---
 
